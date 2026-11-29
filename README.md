@@ -4,10 +4,13 @@
 
 ## Prerequisites
 
+- **MuseScore Studio 4** installed.
 - **Node.js** installed on your machine.
-- A valid `serviceAccountKey.json` file (Firebase credentials).
+- An internet connection.
 
-## Server Setup
+The collaboration server is hosted online. You do **not** need to run `server.js` or have a Firebase service-account key to use the plugin.
+
+## Connection Setup
 
 1. Open a terminal in the project directory and navigate to the server folder:
 
@@ -21,34 +24,71 @@
    npm install
    ```
 
-3. **Crucial:** Ensure the `serviceAccountKey.json` file is placed directly inside the `server` folder.
-4. Start the WebSocket server:
+3. Start the local WebSocket bridge:
+
+   **macOS / Linux:**
 
    ```bash
-   node server.js
+   REMOTE_WS_URL=wss://musescore-rtc.onrender.com node bridge.js
    ```
 
-   _You should see the message: `WebSocket server running on port 8080`_
+   **Windows PowerShell:**
+
+   ```powershell
+   $env:REMOTE_WS_URL="wss://musescore-rtc.onrender.com"
+   node bridge.js
+   ```
+
+4. Leave the terminal running while using the plugin. The bridge listens on port `8080` and forwards MuseScore messages to the online server.
+
+   The terminal should show:
+
+   ```text
+   MuseScore bridge listening on localhost:8080
+   Remote server: wss://musescore-rtc.onrender.com
+   ```
+
+   `Connected to remote server` appears when MuseScore connects through the bridge.
+
+   **Note:** Don't run `node server.js` at the same time as the bridge, since both use port `8080` locally. If Render's free service has been idle, the first connection may take longer.
 
 ## Installing Plugin
 
-1. Take the file labled `MS4RTC.qml` and place it in the MuseScore plugins folder
+1. Copy `MS4RTC.qml` into your MuseScore plugins folder.
 
-   _To find it, open MuseScore, click **Edit → Preferences → Folders**, and check or change the **Plugins** path._
+   To find it, open MuseScore and check **Edit → Preferences → Folders** for the **Plugins** path.
 
-2. Open MuseScore,**Plugins → Plugin Manager**, and enable **MuseScore 4 Real-Time Collab**.
-3. Open a score, and click the plugin from the **Plugins** dropdown in the top left
-4. A new window will open, Click **Host** to host a session or enter a room code and click **Join** to join a session
+2. In MuseScore, open **Plugins → Plugin Manager** and enable **MuseScore 4 Real-Time Collab**.
+3. Open a score and launch the plugin from the **Plugins** menu.
+4. Click **Host** to create a session, or enter an existing session code and click **Join**.
 
-   _If hosting, the room code will appear in the bottom left_
+   The host's session code is displayed in the plugin. Share it with collaborators so they can join from their own computers.
 
-## Running the Plugin Test (Command Line)
+   Each collaborator must run their own local bridge and use the same online server address.
 
-1. Before testing, make sure the server is running and a room is actively being hosted
-2. Open a **second** terminal, navigate to the `server` folder, and run:
+## Testing
 
-   ```bash
-   node test-client.js <ROOM-CODE>
-   ```
+1. Start the bridge and open MuseScore with a score.
+2. Host a session and copy the session code.
+3. Open the plugin on another MuseScore instance or computer, start its bridge if needed, and join with that code.
+4. Check that the joining score receives the host's notes and that edits synchronize between clients.
 
-_You should see messages in the terminal confirming connection and then running tests_
+### Command-line Test Client
+
+With the bridge running and a session already hosted, open another terminal in the `server` folder and run:
+
+```bash
+node test-client.js <ROOM-CODE>
+```
+
+## Running the Server Locally (Development Only)
+
+The shared server is already deployed to Render, so most users can skip this section. If you're developing or testing the backend locally, you'll need a Firebase `serviceAccountKey.json` in the `server` folder (or the configured Firebase environment variable).
+
+```bash
+cd server
+npm install
+node server.js
+```
+
+Stop the bridge before starting the local server. Never commit `serviceAccountKey.json` to GitHub.
