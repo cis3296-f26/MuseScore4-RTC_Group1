@@ -2,12 +2,9 @@
   "name": "server",
   "version": "1.0.0",
   "description": "",
-  "main": "server.js",
+  "main": "index.js",
   "scripts": {
-    "start": "node server.js",
-    "bridge": "node bridge.js",
-    "test": "node --check server.js && node --check bridge.js",
-    "test:bridge": "node test-bridge.js"
+    "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
   "author": "",

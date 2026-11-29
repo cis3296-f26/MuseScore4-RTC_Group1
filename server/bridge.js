@@ -8,7 +8,7 @@ if (!remoteUrl || !/^wss?:\/\//.test(remoteUrl)) {
     process.exit(1);
 }
 
-const localServer = new WebSocketServer({ host: "127.0.0.1", port });
+const localServer = new WebSocketServer({ port });
 
 localServer.on("connection", (local) => {
     const remote = new WebSocket(remoteUrl);

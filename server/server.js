@@ -1,11 +1,8 @@
 const { WebSocketServer } = require("ws");
-const http = require("http");
 const { randomInt, randomUUID } = require("crypto");
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
-const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT
-    ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
-    : require("./serviceAccountKey.json");
+const serviceAccount = require("./serviceAccountKey.json");
 
 const app = initializeApp({
     credential: cert(serviceAccount),
@@ -13,14 +10,8 @@ const app = initializeApp({
 
 const db = getFirestore(app); // Initialize Firestore database
 const port = Number(process.env.PORT) || 8080;
-const server = http.createServer((req, res) => {
-    res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("MuseScore RTC server running");
-});
-const wss = new WebSocketServer({ server });
-server.listen(port, "0.0.0.0", () => {
-    console.log("WebSocket server running on port " + port);
-});
+const wss = new WebSocketServer({ port }); //set port for server to listen on
+console.log("WebSocket server running on port " + port);
 
 const CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
