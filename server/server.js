@@ -1,16 +1,26 @@
 const { WebSocketServer } = require("ws");
+const http = require("http");
 const { randomInt, randomUUID } = require("crypto");
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
-const serviceAccount = require("./serviceAccountKey.json");
+const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT
+    ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
+    : require("./serviceAccountKey.json");
 
 const app = initializeApp({
     credential: cert(serviceAccount),
 });
 
 const db = getFirestore(app); // Initialize Firestore database
-const wss = new WebSocketServer({ port: 8080 }); //set port for server to listen on
-console.log("WebSocket server running on port 8080");
+const port = Number(process.env.PORT) || 8080;
+const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("MuseScore RTC server running");
+});
+const wss = new WebSocketServer({ server });
+server.listen(port, "0.0.0.0", () => {
+    console.log("WebSocket server running on port " + port);
+});
 
 const CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -138,7 +148,7 @@ async function joinSession(ws, rawCode) {
         }
     }
 
-    // Request host score for new client
+    // Ask only the host for an initial snapshot, addressed to this joiner.
     const host = [...wss.clients].find(client =>
         client.isHost && client.sessionCode === code && client.readyState === 1
     );
@@ -248,7 +258,7 @@ wss.on("connection", async function connection(ws) {
                     }
                     break;
                 case "ScoreSnapshot": {
-                    // Verify sender is host
+                    // Only the active session host can supply the initial score.
                     if (!ws.isHost || !ws.sessionCode) {
                         sendJSON(ws, { type: "Error", message: "Only the session host can send score snapshots." });
                         break;
