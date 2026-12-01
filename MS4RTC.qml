@@ -374,8 +374,12 @@ MuseScore {
                 }
 
                 for (var i = 0; i < chordData.pitches.length; i++) {
-                    cursor.addNote(chordData.pitches[i]);
-                }
+                   if (i > 0) {
+                     cursor.rewindToTick(chordData.tick);
+    }
+
+                     cursor.addNote(chordData.pitches[i], i > 0);
+}
 
             } else if ((parsedMsg.operation === "PitchChanged" || parsedMsg.operation === "DurationChanged") && parsedMsg.current) {
                 var newChord = parsedMsg.current;
