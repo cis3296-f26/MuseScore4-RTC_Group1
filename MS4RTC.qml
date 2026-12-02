@@ -233,6 +233,14 @@ MuseScore {
                 !parsedMsg.targetClientId)
                 return;
             var hostSnapshot = root.takeScoreSnapshot();
+            // Send any local edits not yet detected by the timer.
+// They will be queued before the snapshot message.
+root.compareScoreSnapshots(
+    root.lastScoreSnapshot,
+    hostSnapshot
+);
+
+root.lastScoreSnapshot = hostSnapshot;
             api.websocket.send(root.nodeSocketID, JSON.stringify({
                 type: "ScoreSnapshot",
                 targetClientId: parsedMsg.targetClientId,
@@ -285,14 +293,40 @@ MuseScore {
             }
 
             root.lastScoreSnapshot = root.takeScoreSnapshot();
-            root.waitingForHostSnapshot = false;
-            scoreTimer.start();
+            
+root.waitingForHostSnapshot = false;
+
+// Keep the timer stopped until queued edits are replayed.
+sessionStatus.text = "Applying queued score changes...";
+
+api.websocket.send(root.nodeSocketID, JSON.stringify({
+    type: "InitialSnapshotApplied"
+}));
 
             sessionStatus.text = "Host notes synchronized (" + chordPositions + " chord positions).";
 
             console.log("Initial score synchronization completed.");
             return;
         }
+        
+if (parsedMsg.type === "InitialSyncComplete") {
+    root.lastScoreSnapshot = root.takeScoreSnapshot();
+    scoreTimer.start();
+
+    sessionStatus.text = "Score synchronized. Ready to collaborate.";
+    return;
+}
+
+if (parsedMsg.type === "InitialSyncFailed") {
+    root.activeSessionCode = "";
+    root.isHostSession = false;
+    root.waitingForHostSnapshot = false;
+    scoreTimer.stop();
+
+    sessionStatus.text = parsedMsg.message ||
+                         "Initial synchronization failed.";
+    return;
+}
 
         if (parsedMsg.type === "Error") {
             sessionStatus.text = parsedMsg.message || "An error occurred.";

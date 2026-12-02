@@ -24,6 +24,70 @@ function sendJSON(ws, message) {
     }
 }
 
+const syncingRooms = new Map();
+const MAX_SYNC_OPERATIONS = 500;
+
+// Replay operations in their original order.
+function finishInitialSync(code, succeeded) {
+    const sync = syncingRooms.get(code);
+    if (!sync) return;
+
+    syncingRooms.delete(code);
+    clearTimeout(sync.timer);
+
+    for (let i = 0; i < sync.operations.length; i++) {
+        const entry = sync.operations[i];
+
+        for (const client of wss.clients) {
+            if (client === entry.sender ||
+                client.readyState !== 1 ||
+                client.sessionCode !== code) {
+                continue;
+            }
+
+            // Host edits made before the snapshot are
+            // already included in the joiner's snapshot.
+            if (client === sync.joiner &&
+                (!succeeded ||
+                 (entry.fromHost && i < sync.snapshotCutoff))) {
+                continue;
+            }
+
+            sendJSON(client, entry.message);
+        }
+    }
+
+    if (succeeded) {
+        sendJSON(sync.joiner, {
+            type: "InitialSyncComplete"
+        });
+    }
+}
+
+// Release the room if synchronization fails.
+function abortInitialSync(code, reason) {
+    const sync = syncingRooms.get(code);
+    if (!sync) return;
+
+    const joiner = sync.joiner;
+    joiner.sessionCode = null;
+
+    sendJSON(joiner, {
+        type: "InitialSyncFailed",
+        message: reason
+    });
+
+    finishInitialSync(code, false);
+
+    db.collection("sessions").doc(code).update({
+        participants: FieldValue.arrayRemove(joiner.clientId),
+        updatedAt: FieldValue.serverTimestamp()
+    }).catch(error => {
+        console.error("Failed to remove joiner:", error);
+    });
+}
+
+
 function hostIsOnline(code) {
     return [...wss.clients].some(
         (client) => client.sessionCode === code && client.isHost && client.readyState === 1,
@@ -131,6 +195,31 @@ async function joinSession(ws, rawCode) {
     ws.sessionCode = code;
     ws.isHost = false;
 
+    if (syncingRooms.has(code)) {
+    await ref.update({
+        participants: FieldValue.arrayRemove(ws.clientId),
+        updatedAt: FieldValue.serverTimestamp()
+    });
+
+    throw new Error(
+        "Another user is synchronizing. Please try again."
+    );
+}
+
+const sync = {
+    joiner: ws,
+    operations: [],
+    snapshotCutoff: null,
+    timer: null
+};
+
+syncingRooms.set(code, sync);
+
+// Prevent a failed synchronization from blocking the room.
+sync.timer = setTimeout(() => {
+    abortInitialSync(code, "Initial sync timed out.");
+}, 30000);
+
     sendJSON(ws, {
         type: "SessionJoined",
         sessionCode: code,
@@ -160,6 +249,11 @@ async function joinSession(ws, rawCode) {
 async function leaveSession(ws) {
     const code = ws.sessionCode;
     if (!code) return;
+    const sync = syncingRooms.get(code);
+
+if (sync && (sync.joiner === ws || ws.isHost)) {
+    abortInitialSync(code, "A participant disconnected.");
+}
 
     ws.sessionCode = null;
     const ref = db.collection("sessions").doc(code);
@@ -251,6 +345,23 @@ wss.on("connection", async function connection(ws) {
                         ws.sessionRequestPending = false;
                     }
                     break;
+                    case "InitialSnapshotApplied": {
+    const activeSync = syncingRooms.get(ws.sessionCode);
+
+    if (!activeSync ||
+        activeSync.joiner !== ws ||
+        activeSync.snapshotCutoff === null) {
+
+        sendJSON(ws, {
+            type: "Error",
+            message: "No pending snapshot acknowledgment."
+        });
+        break;
+    }
+
+    finishInitialSync(ws.sessionCode, true);
+    break;
+}
                 case "ScoreSnapshot": {
                     // Only the active session host can supply the initial score.
                     if (!ws.isHost || !ws.sessionCode) {
@@ -273,6 +384,22 @@ wss.on("connection", async function connection(ws) {
                         sendJSON(ws, { type: "Error", message: "Joining client is no longer in the session." });
                         break;
                     }
+                    const activeSync = syncingRooms.get(ws.sessionCode);
+
+if (!activeSync ||
+    activeSync.joiner !== joiner ||
+    activeSync.snapshotCutoff !== null) {
+
+    sendJSON(ws, {
+        type: "Error",
+        message: "No matching initial synchronization."
+    });
+    break;
+}
+
+// Operations accepted before this point are separated
+// from operations accepted after the host's snapshot.
+activeSync.snapshotCutoff = activeSync.operations.length;
                     sendJSON(joiner, {
                         type: "ScoreSnapshot",
                         snapshot: parsedData.snapshot,
@@ -284,6 +411,34 @@ wss.on("connection", async function connection(ws) {
                 }
                 case "ScoreOperation": // score operation handler
                     console.log("score operation received:", parsedData);
+                    
+const sync = syncingRooms.get(ws.sessionCode);
+
+if (sync) {
+    // The joining user cannot send edits before initial sync.
+    if (ws === sync.joiner) {
+        sendJSON(ws, {
+            type: "Error",
+            message: "Initial synchronization is not complete."
+        });
+        break;
+    }
+
+    if (sync.operations.length >= MAX_SYNC_OPERATIONS) {
+        abortInitialSync(
+            ws.sessionCode,
+            "Too many edits during synchronization."
+        );
+    } else {
+        sync.operations.push({
+            sender: ws,
+            fromHost: ws.isHost,
+            message: parsedData
+        });
+        break;
+    }
+}
+
                     wss.clients.forEach(function each(client) {
                         //go through each connected client
                         if (
