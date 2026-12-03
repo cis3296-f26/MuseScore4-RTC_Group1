@@ -13,7 +13,6 @@ MuseScore {
     pluginType: "dialog"
     width: 400
     height: 350
-    menuPath: "Plugins.Notes.RTC"
     property int nodeSocketID: -1
     property string activeSessionCode: ""
     property int lastNoteCount: -1
@@ -137,13 +136,14 @@ MuseScore {
             }
             Label {
                 id: sessionStatus
-                text: "Connecting to server..."
+                text: "Connecting to server (Can take up to one minute)..."
                 color: "white"
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }
         }
     }
+    
     function scoreSettings() {
         var info = { staffCount: curScore ? curScore.nstaves : 0, keys: [], timeSignature: "" };
         if (!curScore) return info;
@@ -193,6 +193,74 @@ MuseScore {
         return differences.length ? "Warning: Different " + differences.join(", ") + ". Clefs are not checked." :
             "Clefs and instruments are not checked for differences.";
     }
+    
+    function abortFailedSync(reason) {
+        root.activeSessionCode = "";
+        root.isHostSession = false;
+        root.waitingForHostSnapshot = false;
+        scoreTimer.stop();
+        remoteCursorStatus.text = "Other collaborator: no selection reported"
+        root.lastCursorPositionKey = "";
+        sessionStatus.text = reason + " Fix your score and click Join again.";
+        
+        if (root.nodeSocketID !== -1) {
+            api.websocket.send(root.nodeSocketID, JSON.stringify({ type: "LeaveSession" }));
+        }
+    }
+    
+    function fillRestGap(cursor, targetTick){
+        var failSafe = 0;
+        while (cursor.segment && cursor.tick < targetTick && failSafe < 256) {
+            var gap = targetTick - cursor.tick;
+            var restAdded = false;
+            var prevTick = cursor.tick;
+            
+            for (var i = 0; i < root.tickSizes.length; i++){
+                if (gap >= root.tickSizes[i]) {
+                    cursor.setDuration(1, root.denoms[i]);
+                    cursor.addRest();
+                    restAdded = true;
+                    break;
+                }
+            }
+            if (!restAdded || cursor.tick <= prevTick) {
+                return false;
+            }
+            failSafe++;
+        }
+        return cursor.tick === targetTick;
+    }
+    
+    function ensureTupletAndSeek(cursor, chordData){
+        var t = chordData.tuplet;
+        if (t) {
+            cursor.rewindToTick(t.startTick);
+            if (cursor.tick < t.startTick && !root.fillRestGap(cursor, t.startTick)) {
+                return false;
+            }
+            
+            var existing = cursor.element ? cursor.element.tuplet : null;
+            var matches = existing && existing.duration &&
+                existing.actualNotes === t.actualNotes &&
+                existing.normalNotes === t.normalNotes &&
+                existing.duration.ticks === t.durationTicks;
+            
+            if (!matches){
+                cursor.addTuplet(
+                    fraction(t.actualNotes, t.normalNotes),
+                    fraction(t.durationNum, t.durationDen)
+                );
+            }
+            cursor.rewindToTick(chordData.tick);
+            return cursor.tick === chordData.tick;
+        }
+        
+        cursor.rewindToTick(chordData.tick);
+        if(cursor.tick < chordData.tick) {
+            return root.fillRestGap(cursor, chordData.tick);
+        }
+        return cursor.tick === chordData.tick;
+    }
 
     function onMessageFromServer(msg) {
         var parsedMsg = JSON.parse(msg);
@@ -200,22 +268,21 @@ MuseScore {
             sessionStatus.text = "Connected to server.";
             return;
         }
-
+        
+        if (parsedMsg.type === "SessionLeft") {
+            return
+        }
+        
         if (parsedMsg.type === "SessionCreated" || parsedMsg.type === "SessionJoined") {
             root.activeSessionCode = parsedMsg.sessionCode;
             root.scoreWarning = "";
-
-            if (parsedMsg.type === "SessionCreated") {
-                sessionStatus.text = "Hosting: " + parsedMsg.sessionCode;
-            } else {
-                sessionStatus.text = "Joined: " + parsedMsg.sessionCode;
-            }
 
             root.lastScoreSnapshot = root.takeScoreSnapshot();
             root.lastCursorPositionKey = "";
             if (parsedMsg.type === "SessionCreated") {
                 root.isHostSession = true;
                 root.waitingForHostSnapshot = false;
+                sessionStatus.text = "Hosting: " + parsedMsg.sessionCode;
                 root.pollCursorPosition();
                 scoreTimer.start();
             } else {
@@ -229,23 +296,21 @@ MuseScore {
         }
 
         if (parsedMsg.type === "RequestScoreSnapshot") {
-            if (!root.isHostSession || !root.activeSessionCode || root.nodeSocketID === -1 ||
+            if (!curScore ||!root.isHostSession || !root.activeSessionCode || root.nodeSocketID === -1 ||
                 !parsedMsg.targetClientId)
                 return;
             var hostSnapshot = root.takeScoreSnapshot();
             // Send any local edits not yet detected by the timer.
-// They will be queued before the snapshot message.
-root.compareScoreSnapshots(
-    root.lastScoreSnapshot,
-    hostSnapshot
-);
-
-root.lastScoreSnapshot = hostSnapshot;
+            // They will be queued before the snapshot message.
+            root.compareScoreSnapshots(root.lastScoreSnapshot, hostSnapshot);
+            root.lastScoreSnapshot = hostSnapshot;
+            
             api.websocket.send(root.nodeSocketID, JSON.stringify({
                 type: "ScoreSnapshot",
                 targetClientId: parsedMsg.targetClientId,
                 snapshot: hostSnapshot,
                 staffCount: curScore.nstaves,
+                measureCount: curScore.nmeasures,
                 scoreSettings: root.scoreSettings()
             }));
             console.log("Sent host score snapshot with " + Object.keys(hostSnapshot).length + " chord positions.");
@@ -262,7 +327,7 @@ root.lastScoreSnapshot = hostSnapshot;
 
             if (!parsedMsg.snapshot || typeof parsedMsg.snapshot !== "object") {
                 console.log("Invalid snapshot data.");
-                sessionStatus.text = "Invalid host score snapshot.";
+                root.abortFailedSync("Invalid snapshot data.")
                 return;
             }
 
@@ -275,7 +340,7 @@ root.lastScoreSnapshot = hostSnapshot;
 
             if (!curScore || parsedMsg.staffCount !== curScore.nstaves) {
                 console.log("Staff count mismatch or no score open.");
-                sessionStatus.text = "Cannot sync: incompatible score.";
+                root.abortFailedSync("Cannot sync: staff count mismatch.")
                 return;
             }
 
@@ -283,50 +348,50 @@ root.lastScoreSnapshot = hostSnapshot;
 
             root.lastSyncError = "Unknown error";
 
-            var success = root.applyHostSnapshot(parsedMsg.snapshot);
+            var success = root.applyHostSnapshot(parsedMsg.snapshot, parsedMsg.measureCount);
 
             console.log("applyHostSnapshot result:", success);
 
             if (!success) {
-                sessionStatus.text = "Initial sync failed: " + root.lastSyncError;
+                root.abortFailedSync("Initial sync failed: " + root.lastSyncError + ".");
                 return;
             }
 
             root.lastScoreSnapshot = root.takeScoreSnapshot();
-            
-root.waitingForHostSnapshot = false;
+            root.waitingForHostSnapshot = false;
 
-// Keep the timer stopped until queued edits are replayed.
-sessionStatus.text = "Applying queued score changes...";
-
-api.websocket.send(root.nodeSocketID, JSON.stringify({
-    type: "InitialSnapshotApplied"
-}));
-
+            // Keep the timer stopped until queued edits are replayed.
             sessionStatus.text = "Host notes synchronized (" + chordPositions + " chord positions).";
+
+            api.websocket.send(root.nodeSocketID, JSON.stringify({
+                type: "InitialSnapshotApplied"
+            }));
 
             console.log("Initial score synchronization completed.");
             return;
         }
         
-if (parsedMsg.type === "InitialSyncComplete") {
-    root.lastScoreSnapshot = root.takeScoreSnapshot();
-    scoreTimer.start();
+        if (parsedMsg.type === "InitialSyncComplete") {
+            root.lastScoreSnapshot = root.takeScoreSnapshot();
+            root.pollCursorPosition();
+            scoreTimer.start();
 
-    sessionStatus.text = "Score synchronized. Ready to collaborate.";
-    return;
-}
+            sessionStatus.text = "Score synchronized. Ready to collaborate.";
+            return;
+        }
 
-if (parsedMsg.type === "InitialSyncFailed") {
-    root.activeSessionCode = "";
-    root.isHostSession = false;
-    root.waitingForHostSnapshot = false;
-    scoreTimer.stop();
+        if (parsedMsg.type === "InitialSyncFailed") {
+            root.activeSessionCode = "";
+            root.scoreWarning = "";
+            root.isHostSession = false;
+            root.waitingForHostSnapshot = false;
+            scoreTimer.stop();
+            remoteCursorStatus.text = "Other collaborator: no selection reported";
+            root.lastCursorPositionKey = "";
 
-    sessionStatus.text = parsedMsg.message ||
-                         "Initial synchronization failed.";
-    return;
-}
+            sessionStatus.text = parsedMsg.message || "Initial synchronization failed.";
+            return;
+        }
 
         if (parsedMsg.type === "Error") {
             sessionStatus.text = parsedMsg.message || "An error occurred.";
@@ -365,10 +430,8 @@ if (parsedMsg.type === "InitialSyncFailed") {
             return;
         }
         if (parsedMsg.type === "ScoreOperation") {
-            if (root.waitingForHostSnapshot) return;
-            if (parsedMsg.operation === "NoteSelectionChanged") {
-                return; // Prevent local cursor from snapping to the note when a remote user selects it
-            }
+            if (root.waitingForHostSnapshot || !curScore) return;
+            if (parsedMsg.operation === "NoteSelectionChanged") return; // Prevent local cursor from snapping to the note when a remote user selects it
 
             isRemoteUpdate = true;
             curScore.startCmd();
@@ -377,89 +440,35 @@ if (parsedMsg.type === "InitialSyncFailed") {
 
             if (parsedMsg.operation === "ChordAdded" && parsedMsg.current) {
                 var chordData = parsedMsg.current;
-
                 cursor.track = (chordData.track !== undefined) ? chordData.track : 0;
-                cursor.rewindToTick(chordData.tick);
-
-                var failSafe = 0;
-                while (cursor.tick < chordData.tick) {
-                    var gap = chordData.tick - cursor.tick;
-                    var restAdded = false;
-                    var prevTick = cursor.tick;
-
-                    for (var i = 0; i < root.tickSizes.length; i++) {
-                        if (gap >= root.tickSizes[i]) {
-                            cursor.setDuration(1, root.denoms[i]);
-                            cursor.addRest();
-                            restAdded = true;
-                            break;
-                        }
+                
+                if (root.ensureTupletAndSeek(cursor, chordData)) {
+                    cursor.setDuration(chordData.duration > 0 ? chordData.duration : 480, 1920);
+                    for (var i = 0; i < chordData.pitches.length; i++){
+                        if (i > 0) cursor.rewindToTick(chordData.tick);
+                        cursor.addNote(chordData.pitches[i], i > 0);
                     }
-                    if (!restAdded || cursor.tick <= prevTick)
-                        break;
-
-                    failSafe++;
                 }
-
-                if (chordData.duration > 0) {
-                    cursor.setDuration(chordData.duration, 1920);
-                } else {
-                    cursor.setDuration(1, 4);
-                }
-
-                for (var i = 0; i < chordData.pitches.length; i++) {
-                   if (i > 0) {
-                     cursor.rewindToTick(chordData.tick);
-    }
-
-                     cursor.addNote(chordData.pitches[i], i > 0);
-}
-
             } else if ((parsedMsg.operation === "PitchChanged" || parsedMsg.operation === "DurationChanged") && parsedMsg.current) {
                 var newChord = parsedMsg.current;
                 cursor.track = (newChord.track !== undefined) ? newChord.track : 0;
-                cursor.rewindToTick(newChord.tick);
-
-                if (newChord.duration > 0) {
-                    cursor.setDuration(newChord.duration, 1920);
-                } else {
-                    cursor.setDuration(1, 4);
-                }
-
-                for (var i = 0; i < newChord.pitches.length; i++) {
-                    cursor.addNote(newChord.pitches[i], i > 0);
+                
+                if (root.ensureTupletAndSeek(cursor, newChord)) {
+                    cursor.setDuration(newChord.duration > 0 ? newChord.duration : 480, 1920);
+                    for (var j = 0; j < newChord.pitches.length; j++){
+                        if (j > 0) cursor.rewindToTick(newChord.tick);
+                        cursor.addNote(newChord.pitches[j], j > 0);
+                    }
                 }
 
             } else if (parsedMsg.operation === "ChordRemoved" && parsedMsg.previous) {
                 var oldChord = parsedMsg.previous;
                 cursor.track = (oldChord.track !== undefined) ? oldChord.track : 0;
                 cursor.rewindToTick(oldChord.tick);
-
-                if (oldChord.duration > 0) {
-                    cursor.setDuration(oldChord.duration, 1920);
-                } else {
-                    cursor.setDuration(1, 4);
-                }
+                
+                cursor.setDuration(oldChord.duration > 0 ? oldChord.duration : 480, 1920);
                 cursor.addRest();
             }
-            /*
-            else if(parsedMsg.operation === "NoteCountChanged" && parsedMsg.note){
-                var noteData = parsedMsg.note;
-
-                cursor.track = (noteData.track !== undefined) ? noteData.track : 0;
-                cursor.rewindToTick(noteData.startTick);
-                if (noteData.duration > 0){
-                    cursor.setDuration(noteData.duration, 1920)
-                }
-                else{
-                    cursor.setDuration(1, 4);
-                }
-
-                cursor.addNote(noteData.pitch);
-                root.lastPitch = noteData.pitch;
-                root.lastTick = noteData.startTick;
-            }
-            */
 
             curScore.endCmd();
 
@@ -474,27 +483,7 @@ if (parsedMsg.type === "InitialSyncFailed") {
         source: tempPath() + "/MuseScoreScript.log"
         onError: console.log(msg)
     }
-    /*
-    function countNotes() {
-        if (!curScore) return 0;
-
-        var count = 0;
-        var cursor = curScore.newCursor();
-
-        cursor.rewind(0);
-
-        while (cursor.segment) {
-            if (cursor.element && cursor.element.type === Element.CHORD) {
-                count += cursor.element.notes.length;
-            }
-            cursor.next();
-        }
-
-        return count;
-    }
-    */
-    // Read notes from all staves and voices. Each track has four voices.
-    // This is a detection only snapshot, it does not modify the score.
+    
     function takeScoreSnapshot() {
         var snapshot = {};
         if (!curScore)
@@ -505,9 +494,37 @@ if (parsedMsg.type === "InitialSyncFailed") {
             var cursor = curScore.newCursor();
             cursor.track = track;
             cursor.rewind(0);
+            
+            var activeTuplet = null;
+            var activeTupletStart = -1;
+            var activeTupletEnd = -1;
 
             while (cursor.segment) {
                 var element = cursor.element;
+                var tupletInfo = null;
+                
+                if (element && element.tuplet) {
+                    var t = element.tuplet;
+                    var tDur = t.duration;
+                    if (cursor.tick >= activeTupletEnd || activeTupletStart < 0) {
+                        activeTupletStart = cursor.tick;
+                        activeTupletEnd = cursor.tick + (tDur ? tDur.ticks : 0);
+                        activeTuplet = {
+                            startTick: activeTupletStart,
+                            actualNotes: t.actualNotes,
+                            normalNotes: t.normalNotes,
+                            durationNum: tDur ? tDur.numerator : 1,
+                            durationDen: tDur ? tDur.denominator : 4,
+                            durationTicks: tDur ? tDur.ticks : 480
+                        };
+                    }
+                    tupletInfo = activeTuplet;
+                } else if (cursor.tick >= activeTupletEnd){
+                    activeTuplet = null;
+                    activeTupletStart = -1;
+                    activeTupletEnd = -1;
+                }
+                
                 if (element && element.type === Element.CHORD) {
                     var pitches = [];
                     for (var i = 0; i < element.notes.length; i++) {
@@ -518,12 +535,22 @@ if (parsedMsg.type === "InitialSyncFailed") {
                     });
 
                     var duration = element.duration ? element.duration.ticks : -1;
+                    var actualDuration = duration;
+                    if (element.actualDuration && element.actualDuration.ticks > 0) {
+                        actualDuration = element.actualDuration.ticks;
+                    } else if (element.globalDuration && element.globalDuration.ticks > 0) {
+                        actualDuration = element.globalDuration.ticks;
+                    } else if (tupletInfo && tupletInfo.actualNotes > 0) {
+                        actualDuration = Math.round(duration * tupletInfo.normalNotes / tupletInfo.actualNotes);
+                    }
                     var key = track + ":" + cursor.tick;
                     snapshot[key] = {
                         track: track,
                         tick: cursor.tick,
                         pitches: pitches,
-                        duration: duration
+                        duration: duration,
+                        actualDuration: actualDuration,
+                        tuplet: tupletInfo
                     };
                 }
                 cursor.next();
@@ -532,7 +559,7 @@ if (parsedMsg.type === "InitialSyncFailed") {
         return snapshot;
     }
 
-    function applyHostSnapshot(snapshot) {
+    function applyHostSnapshot(snapshot, hostMeasureCount) {
         root.lastSyncError = "Unknown error";
 
         if (!curScore || !snapshot || Array.isArray(snapshot)) {
@@ -543,7 +570,6 @@ if (parsedMsg.type === "InitialSyncFailed") {
         var keys = Object.keys(snapshot);
         var trackCount = curScore.nstaves * 4;
         var tracks = {};
-        var restSizes = [1920, 960, 480, 240, 120, 60, 30];
         var commandStarted = false;
 
         for (var i = 0; i < keys.length; i++) {
@@ -587,13 +613,19 @@ if (parsedMsg.type === "InitialSyncFailed") {
                     root.lastSyncError = "Overlapping notes in track " + trackKey;
                     return false;
                 }
-                if (chords[j].tick % 30 !== 0 ||
+                if (chords[j].tuplet) {
+                    if (chords[j].tuplet.startTick % 30 !== 0) {
+                        root.lastSyncError = "Unsupported tuplet at " +
+                            trackKey + ":" + chords[j].tick;
+                        return false;
+                    }
+                } else if (chords[j].tick % 30 !== 0 ||
                     chords[j].duration % 30 !== 0) {
                     root.lastSyncError = "Unsupported rhythm at " +
                         trackKey + ":" + chords[j].tick;
                     return false;
                 }
-                endTick = chords[j].tick + chords[j].duration;
+                endTick = chords[j].tick + (chords[j].actualDuration || chords[j].duration);
             }
         }
 
@@ -603,6 +635,10 @@ if (parsedMsg.type === "InitialSyncFailed") {
         try {
             curScore.startCmd();
             commandStarted = true;
+            
+            if (Number.isInteger(hostMeasureCount) && hostMeasureCount > curScore.nmeasures) {
+                curScore.appendMeasures(hostMeasureCount - curScore.nmeasures);
+            }
 
             var existing = root.takeScoreSnapshot();
             var oldKeys = Object.keys(existing);
@@ -641,40 +677,16 @@ if (parsedMsg.type === "InitialSyncFailed") {
                 if (!cursor.segment || cursor.tick !== 0) {
                     throw new Error("Cannot start track " + trackNumber);
                 }
-
-                var position = 0;
-
+                
                 for (var n = 0; n < notes.length; n++) {
                     var data = notes[n];
-                    var gap = data.tick - position;
-
-                    while (gap > 0) {
-                        var restDuration = 0;
-
-                        for (var r = 0; r < restSizes.length; r++) {
-                            if (restSizes[r] <= gap) {
-                                restDuration = restSizes[r];
-                                break;
-                            }
-                        }
-
-                        if (restDuration === 0) {
-                            throw new Error("Cannot fill gap before " +
-                                trackNumber + ":" + data.tick);
-                        }
-
-                        cursor.setDuration(restDuration, 1920);
-                        cursor.addRest();
-                        position += restDuration;
-                        gap -= restDuration;
+                    if (!root.ensureTupletAndSeek(cursor, data)){
+                        throw new Error("Cannot ensure tuplet for note at " + trackNumber + ":" + data.tick);
                     }
-
                     cursor.setDuration(data.duration, 1920);
                     cursor.addNote(data.pitches[0]);
-                    position = data.tick + data.duration;
                 }
             }
-
             // Add other pitches after the rhythm is in place.
             for (var v = 0; v < keys.length; v++) {
                 var hostChord = snapshot[keys[v]];
@@ -714,6 +726,7 @@ if (parsedMsg.type === "InitialSyncFailed") {
                 var actual = result[keys[x]];
 
                 if (!actual || actual.duration !== expected.duration ||
+                    (expected.actualDuration && actual.actualDuration !== expected.actualDuration) ||
                     JSON.stringify(actual.pitches) !==
                     JSON.stringify(expected.pitches.slice().sort(function(a, b) {
                         return a - b;
@@ -741,7 +754,6 @@ if (parsedMsg.type === "InitialSyncFailed") {
         }
     }
 
-
     function sendDetectedChange(operation, previous, current) {
         console.log("Detected " + operation + ": " + JSON.stringify({
             previous: previous,
@@ -768,7 +780,10 @@ if (parsedMsg.type === "InitialSyncFailed") {
                 if (JSON.stringify(oldChord.pitches) !== JSON.stringify(newChord.pitches)) {
                     root.sendDetectedChange("PitchChanged", oldChord, newChord);
                 }
-                if (oldChord.duration !== newChord.duration) {
+                
+                if (oldChord.duration !== newChord.duration ||
+                    oldChord.actualDuration !== newChord.actualDuration ||
+                    JSON.stringify(oldChord.tuplet || null) !== JSON.stringify(newChord.tuplet || null)) {
                     root.sendDetectedChange("DurationChanged", oldChord, newChord);
                 }
             }
@@ -778,38 +793,6 @@ if (parsedMsg.type === "InitialSyncFailed") {
                 root.sendDetectedChange("ChordRemoved", previous[key], null);
             }
         }
-    }
-
-    function getSelectedNoteData() {
-        if (!curScore || !curScore.selection || curScore.selection.elements.length === 0) {
-            return null;
-        }
-
-        var el = curScore.selection.elements[0];
-        var realTick = -1;
-
-        if (el.type === Element.NOTE) {
-            var chord = el.parent;
-            if (chord && chord.parent) {
-                realTick = chord.parent.tick;
-            }
-            return {
-                pitch: el.pitch,
-                startTick: realTick,
-                duration: chord && chord.duration ? chord.duration.ticks : -1
-            };
-        }
-
-        if (el.type === Element.CHORD && el.notes.length > 0) {
-            var seg = el.parent;
-            return {
-                pitch: el.notes[0].pitch,
-                startTick: realTick,
-                duration: el.duration ? el.duration.ticks : -1
-            };
-        }
-
-        return null;
     }
 
     // Read the visible GUI selection, not a separate traversal cursor.
@@ -880,41 +863,6 @@ if (parsedMsg.type === "InitialSyncFailed") {
             var currentSnapshot = root.takeScoreSnapshot();
             root.compareScoreSnapshots(root.lastScoreSnapshot, currentSnapshot);
             root.lastScoreSnapshot = currentSnapshot;
-
-            // Retain the original note count change detection.
-
-            var noteData = root.getSelectedNoteData();
-            /* Redundant Code. Keeping just in case
-            var currentCount = root.countNotes();
-            if (currentCount !== root.lastNoteCount) {
-                if (root.nodeSocketID !== -1) {
-                    api.websocket.send(root.nodeSocketID, JSON.stringify({
-                        type: "ScoreOperation",
-                        operation: "NoteCountChanged",
-                        previousCount: root.lastNoteCount,
-                        currentCount: currentCount,
-                        note: noteData
-                    }));
-                }
-                root.lastNoteCount = currentCount;
-                if (noteData) {
-                    root.lastPitch = noteData.pitch;
-                    root.lastTick = noteData.startTick;
-                }
-
-            }
-            */
-            if (noteData && (noteData.pitch !== root.lastPitch || noteData.startTick !== root.lastTick)) {
-                if (root.nodeSocketID !== -1) {
-                    api.websocket.send(root.nodeSocketID, JSON.stringify({
-                        type: "ScoreOperation",
-                        operation: "NoteSelectionChanged",
-                        note: noteData
-                    }));
-                }
-                root.lastPitch = noteData.pitch;
-                root.lastTick = noteData.startTick;
-            }
         }
     }
 

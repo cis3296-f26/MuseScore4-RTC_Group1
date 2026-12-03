@@ -1,9 +1,9 @@
 const { WebSocket, WebSocketServer } = require("ws");
 
-const remoteUrl = process.env.REMOTE_WS_URL;
+const remoteUrl = process.env.REMOTE_WS_URL || "wss://musescore-rtc.onrender.com";
 const port = Number(process.env.LOCAL_PORT) || 8080;
 
-if (!remoteUrl || !/^wss?:\/\//.test(remoteUrl)) {
+if (!/^wss?:\/\//.test(remoteUrl)) {
     console.error("Set REMOTE_WS_URL to your server's ws:// or wss:// address.");
     process.exit(1);
 }

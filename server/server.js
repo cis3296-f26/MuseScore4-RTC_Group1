@@ -6,7 +6,7 @@ const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT
     ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
     : require("./serviceAccountKey.json");
-    
+
 const app = initializeApp({
     credential: cert(serviceAccount),
 });
@@ -49,7 +49,7 @@ function finishInitialSync(code, succeeded) {
             // already included in the joiner's snapshot.
             if (client === sync.joiner &&
                 (!succeeded ||
-                 (entry.fromHost && i < sync.snapshotCutoff))) {
+                    (entry.fromHost && i < sync.snapshotCutoff))) {
                 continue;
             }
 
@@ -65,17 +65,19 @@ function finishInitialSync(code, succeeded) {
 }
 
 // Release the room if synchronization fails.
-function abortInitialSync(code, reason) {
+function abortInitialSync(code, reason, notifyJoiner = true) {
     const sync = syncingRooms.get(code);
     if (!sync) return;
 
     const joiner = sync.joiner;
     joiner.sessionCode = null;
 
-    sendJSON(joiner, {
-        type: "InitialSyncFailed",
-        message: reason
-    });
+    if (notifyJoiner) {
+        sendJSON(joiner, {
+            type: "InitialSyncFailed",
+            message: reason
+        });
+    }
 
     finishInitialSync(code, false);
 
@@ -192,33 +194,33 @@ async function joinSession(ws, rawCode) {
         return;
     }
 
+    if (syncingRooms.has(code)) {
+        await ref.update({
+            participants: FieldValue.arrayRemove(ws.clientId),
+            updatedAt: FieldValue.serverTimestamp()
+        });
+
+        throw new Error(
+            "Another user is synchronizing. Please try again."
+        );
+    }
+
     ws.sessionCode = code;
     ws.isHost = false;
 
-    if (syncingRooms.has(code)) {
-    await ref.update({
-        participants: FieldValue.arrayRemove(ws.clientId),
-        updatedAt: FieldValue.serverTimestamp()
-    });
+    const sync = {
+        joiner: ws,
+        operations: [],
+        snapshotCutoff: null,
+        timer: null
+    };
 
-    throw new Error(
-        "Another user is synchronizing. Please try again."
-    );
-}
+    syncingRooms.set(code, sync);
 
-const sync = {
-    joiner: ws,
-    operations: [],
-    snapshotCutoff: null,
-    timer: null
-};
-
-syncingRooms.set(code, sync);
-
-// Prevent a failed synchronization from blocking the room.
-sync.timer = setTimeout(() => {
-    abortInitialSync(code, "Initial sync timed out.");
-}, 30000);
+    // Prevent a failed synchronization from blocking the room.
+    sync.timer = setTimeout(() => {
+        abortInitialSync(code, "Initial sync timed out.");
+    }, 30000);
 
     sendJSON(ws, {
         type: "SessionJoined",
@@ -246,19 +248,24 @@ sync.timer = setTimeout(() => {
 }
 
 // DISCONNECT: Update Firebase when someone leaves
-async function leaveSession(ws) {
+async function leaveSession(ws, options = {}) {
     const code = ws.sessionCode;
     if (!code) return;
+
+    const wasHost = ws.isHost;
     const sync = syncingRooms.get(code);
 
-if (sync && (sync.joiner === ws || ws.isHost)) {
-    abortInitialSync(code, "A participant disconnected.");
-}
+    if (sync && (sync.joiner === ws || ws.isHost)) {
+        const notifyJoiner = !(options.initiatedByClient && sync.joiner === ws);
+        const reason = wasHost ? "Session host disconnected." : "A participant disconnected.";
+        abortInitialSync(code, reason, notifyJoiner);
+    }
 
     ws.sessionCode = null;
+    ws.isHost = false;
     const ref = db.collection("sessions").doc(code);
 
-    if (ws.isHost) {
+    if (wasHost) {
         // Close the room for everybody.
         for (const client of wss.clients) {
             if (client.sessionCode === code) {
@@ -288,12 +295,17 @@ if (sync && (sync.joiner === ws || ws.isHost)) {
     }
 }
 
-wss.on("connection", async function connection(ws) {
+wss.on("connection", function connection(ws) {
     // Handle new client connection
     ws.clientId = randomUUID();
     ws.sessionCode = null;
     ws.isHost = false;
     ws.sessionRequestPending = false;
+
+    ws.isAlive = true;
+    ws.on("pong", () => {
+        ws.isAlive = true;
+    });
 
     ws.on("close", () => {
         leaveSession(ws).catch((error) => {
@@ -345,23 +357,27 @@ wss.on("connection", async function connection(ws) {
                         ws.sessionRequestPending = false;
                     }
                     break;
-                    case "InitialSnapshotApplied": {
-    const activeSync = syncingRooms.get(ws.sessionCode);
+                case "LeaveSession":
+                    await leaveSession(ws, { initiatedByClient: true });
+                    sendJSON(ws, { type: "SessionLeft" });
+                    break;
+                case "InitialSnapshotApplied": {
+                    const activeSync = syncingRooms.get(ws.sessionCode);
 
-    if (!activeSync ||
-        activeSync.joiner !== ws ||
-        activeSync.snapshotCutoff === null) {
+                    if (!activeSync ||
+                        activeSync.joiner !== ws ||
+                        activeSync.snapshotCutoff === null) {
 
-        sendJSON(ws, {
-            type: "Error",
-            message: "No pending snapshot acknowledgment."
-        });
-        break;
-    }
+                        sendJSON(ws, {
+                            type: "Error",
+                            message: "No pending snapshot acknowledgment."
+                        });
+                        break;
+                    }
 
-    finishInitialSync(ws.sessionCode, true);
-    break;
-}
+                    finishInitialSync(ws.sessionCode, true);
+                    break;
+                }
                 case "ScoreSnapshot": {
                     // Only the active session host can supply the initial score.
                     if (!ws.isHost || !ws.sessionCode) {
@@ -386,58 +402,59 @@ wss.on("connection", async function connection(ws) {
                     }
                     const activeSync = syncingRooms.get(ws.sessionCode);
 
-if (!activeSync ||
-    activeSync.joiner !== joiner ||
-    activeSync.snapshotCutoff !== null) {
+                    if (!activeSync ||
+                        activeSync.joiner !== joiner ||
+                        activeSync.snapshotCutoff !== null) {
 
-    sendJSON(ws, {
-        type: "Error",
-        message: "No matching initial synchronization."
-    });
-    break;
-}
+                        sendJSON(ws, {
+                            type: "Error",
+                            message: "No matching initial synchronization."
+                        });
+                        break;
+                    }
 
-// Operations accepted before this point are separated
-// from operations accepted after the host's snapshot.
-activeSync.snapshotCutoff = activeSync.operations.length;
+                    // Operations accepted before this point are separated
+                    // from operations accepted after the host's snapshot.
+                    activeSync.snapshotCutoff = activeSync.operations.length;
                     sendJSON(joiner, {
                         type: "ScoreSnapshot",
                         snapshot: parsedData.snapshot,
                         staffCount: parsedData.staffCount,
+                        measureCount: parsedData.measureCount,
                         scoreSettings: parsedData.scoreSettings
                     });
                     console.log("Host score snapshot forwarded to joining client in session:", ws.sessionCode);
                     break;
                 }
-                case "ScoreOperation": // score operation handler
+                case "ScoreOperation": {// score operation handler
                     console.log("score operation received:", parsedData);
-                    
-const sync = syncingRooms.get(ws.sessionCode);
 
-if (sync) {
-    // The joining user cannot send edits before initial sync.
-    if (ws === sync.joiner) {
-        sendJSON(ws, {
-            type: "Error",
-            message: "Initial synchronization is not complete."
-        });
-        break;
-    }
+                    const sync = syncingRooms.get(ws.sessionCode);
 
-    if (sync.operations.length >= MAX_SYNC_OPERATIONS) {
-        abortInitialSync(
-            ws.sessionCode,
-            "Too many edits during synchronization."
-        );
-    } else {
-        sync.operations.push({
-            sender: ws,
-            fromHost: ws.isHost,
-            message: parsedData
-        });
-        break;
-    }
-}
+                    if (sync) {
+                        // The joining user cannot send edits before initial sync.
+                        if (ws === sync.joiner) {
+                            sendJSON(ws, {
+                                type: "Error",
+                                message: "Initial synchronization is not complete."
+                            });
+                            break;
+                        }
+
+                        if (sync.operations.length >= MAX_SYNC_OPERATIONS) {
+                            abortInitialSync(
+                                ws.sessionCode,
+                                "Too many edits during synchronization."
+                            );
+                        } else {
+                            sync.operations.push({
+                                sender: ws,
+                                fromHost: ws.isHost,
+                                message: parsedData
+                            });
+                            break;
+                        }
+                    }
 
                     wss.clients.forEach(function each(client) {
                         //go through each connected client
@@ -451,7 +468,9 @@ if (sync) {
                             client.send(textData); //transmit the data
                         }
                     });
-                    break; //stop loop when done with score op
+                    break;
+                }
+                //stop loop when done with score op
                 case "CursorPosition":
                     console.log("Cursor position received:", parsedData);
                     if (
@@ -490,7 +509,7 @@ if (sync) {
                     break; //stop loop when done
                 default:
                     console.log("Unknown message type received:", parsedData.type);
-                    ws.send(JSON.stringify({ type: "Error", message: "Unknown message type" })); //if wrong data received
+                    sendJSON(ws, { type: "Error", message: "Unknown message type" }); //if wrong data received
             }
         } catch (error) {
             console.error("Message processing error:", error);
@@ -501,26 +520,24 @@ if (sync) {
             });
         }
     });
-    ws.send(
-        JSON.stringify({
-            type: "Connected",
-            message: "Successfully connected to MuseScore RTC server",
-            timeStamp: new Date().toISOString(),
-        }),
-    ); //message sent to client(s) to confirm connection
 
-    try {
-        const docRef = await db.collection("server_status").add({
-            //notift users when new client joins
-            event: "New Client Connected",
-            timestamp: FieldValue.serverTimestamp(), //log the time when the new client connected in the db
-        });
-
-        console.log("Firestore test successfully written with ID:", docRef.id); //output successful firestore write id
-    } catch (error) {
-        console.error("Error occurred while writing to Firestore:", error.message);
-    }
+    sendJSON(ws, {
+        type: "Connected",
+        message: "Connected to MuseScore RTC server",
+        timeStamp: new Date().toISOString(),
+    });
 });
 
+const hearbeat = setInterval(() => {
+    wss.clients.forEach((ws) => {
+        if (ws.isAlive === false) {
+            return ws.terminate();
+        }
+        ws.isAlive = false;
+        ws.ping();
+    })
+}, 30000)
 
-
+wss.on("close", (ws) => {
+    clearInterval(hearbeat);
+});
