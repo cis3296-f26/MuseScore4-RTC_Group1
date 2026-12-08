@@ -1,4 +1,6 @@
+
 name: Build MuseScore RTC installers
+
 on:
   workflow_dispatch:
   push:
@@ -11,24 +13,40 @@ jobs:
       matrix:
         include:
           - os: macos-15-intel
-            target: dist:mac
+            command: dist:mac
           - os: windows-latest
-            target: dist:win
+            command: dist:win
+
     runs-on: ${{ matrix.os }}
+
+    defaults:
+      run:
+        working-directory: launcher
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
       - name: Install dependencies
-        working-directory: launcher
         run: npm install
-      - name: Build installer
-        working-directory: launcher
+
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run ${{ matrix.command }}
-      - uses: actions/upload-artifact@v4
+
+      - name: Build macOS installer
+        if: runner.os == 'macOS'
+        run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
         with:
           name: museScore-rtc-${{ runner.os }}
           path: launcher/dist/*
