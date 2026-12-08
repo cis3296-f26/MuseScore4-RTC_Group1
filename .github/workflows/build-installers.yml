@@ -10,10 +10,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            command: dist:mac
+          - os: macos-15-intel
+            target: dist:mac
           - os: windows-latest
-            command: dist:win
+            target: dist:win
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
