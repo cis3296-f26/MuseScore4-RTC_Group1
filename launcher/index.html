@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self';" />
+<title>MuseScore RTC</title>
+<style>
+body { margin: 0; background: #29384b; color: #fff; font: 15px system-ui, sans-serif; }
+main { padding: 28px 30px; }
+h1 { font-size: 27px; margin: 0 0 6px; }
+p { color: #d7e2f0; line-height: 1.5; }
+section { margin-top: 22px; padding-top: 15px; border-top: 1px solid #526176; }
+button { padding: 10px 15px; border: 0; border-radius: 6px; margin-right: 9px; margin-top: 6px; cursor: pointer; font-weight: 600; }
+#status { font-weight: 700; color: #b7edcf; }
+#installResult { color: #b7edcf; overflow-wrap: anywhere; }
+small { color: #c2d1e2; display: block; margin-top: 10px; }
+</style>
+</head>
+<body><main>
+<h1>MuseScore RTC</h1>
+<p>Real-time collaboration for MuseScore Studio 4.</p>
+<section>
+<strong>1. Install the plugin</strong>
+<p>Copy the plugin into MuseScore's Plugins folder. If MuseScore uses a custom folder, choose it below.</p>
+<button id="install">Install Plugin</button>
+<button id="custom">Choose Folder</button>
+<small id="folder"></small><small id="installResult"></small>
+</section>
+<section>
+<strong>2. Connect to collaboration server</strong>
+<p>Status: <span id="status">Starting…</span></p>
+<button id="start">Start Connection</button>
+<button id="stop">Stop Connection</button>
+</section>
+<section><strong>3. Open MuseScore</strong>
+<p>Enable the plugin in MuseScore's Plugin Manager, open a score, then choose Host or Join. <b>Keep this app open</b> while collaborating.</p>
+</section>
+</main><script src="renderer.js"></script></body></html>

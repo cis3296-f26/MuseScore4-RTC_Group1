@@ -1,0 +1,29 @@
+{
+  "name": "musescore-rtc-launcher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MuseScore RTC desktop launcher and cloud bridge",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist:mac": "electron-builder --mac dmg zip",
+    "dist:win": "electron-builder --win nsis"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "electron": "^39.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "edu.temple.musescorertc.launcher",
+    "productName": "MuseScore RTC",
+    "asar": true,
+    "files": ["main.js", "preload.js", "renderer.js", "index.html", "bridge.js", "assets/MS4RTC.qml", "package.json"],
+    "directories": {"output": "dist"},
+    "mac": {"target": ["dmg", "zip"], "category": "public.app-category.music", "hardenedRuntime": false, "identity": null},
+    "win": {"target": ["nsis"]},
+    "nsis": {"oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true}
+  }
+}
